@@ -12,377 +12,731 @@ st.set_page_config(
     layout="wide"
 )
 
-# Database connection
-@st.cache_resource
-def connect_db():
+# Node 0 is the origin/full copy. Node 1 holds even trans_ids, Node 2 odd.
+NODE_ORDER = ["node0", "node1", "node2"]
+NODE_LABELS = {
+    "node0": "Node 0",
+    "node1": "Node 1",
+    "node2": "Node 2"
+}
+
+# Set to False to hide the node status banner
+SHOW_NODE_BANNER = True
+
+# Re-check node health automatically every N seconds (set to None to disable)
+NODE_STATUS_REFRESH_SECONDS = 5
+
+# Allowed transaction date range. The dataset spans 1993-2016, so the forms use
+# explicit Year/Month/Day selects: Streamlit's calendar only lists a 20-year
+# window around the selected date, which hides years outside that window.
+MIN_TRANSACTION_DATE = date(1993, 1, 1)
+MAX_TRANSACTION_DATE = date.today()
+
+MONTH_NAMES = [
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December",
+]
+
+
+def render_date_selector(label, default_date, key_prefix):
+    """Year/Month/Day selects covering the full allowed date range."""
+    if default_date is None:
+        default_date = date.today()
+
+    years = list(range(MIN_TRANSACTION_DATE.year, MAX_TRANSACTION_DATE.year + 1))
+    default_year = default_date.year if default_date.year in years else years[-1]
+
+    st.markdown(f"**{label}**")
+    year_col, month_col, day_col = st.columns([1.1, 1.7, 0.9])
+    with year_col:
+        year = st.selectbox(
+            "Year",
+            years,
+            index=years.index(default_year),
+            key=f"{key_prefix}_year"
+        )
+    with month_col:
+        month = st.selectbox(
+            "Month",
+            list(range(1, 13)),
+            index=default_date.month - 1,
+            format_func=lambda m: MONTH_NAMES[m - 1],
+            key=f"{key_prefix}_month"
+        )
+    with day_col:
+        day = st.selectbox(
+            "Day",
+            list(range(1, 32)),
+            index=min(default_date.day, 31) - 1,
+            key=f"{key_prefix}_day"
+        )
+    return year, month, day
+
+
+def build_transaction_date(year, month, day):
+    """Combine the selects into a date, returning (date, error)."""
+    try:
+        selected = date(int(year), int(month), int(day))
+    except ValueError:
+        return None, (
+            "Invalid date: that day does not exist in the selected month."
+        )
+
+    if selected < MIN_TRANSACTION_DATE or selected > MAX_TRANSACTION_DATE:
+        return None, (
+            f"Date must be between {MIN_TRANSACTION_DATE.isoformat()} "
+            f"and {MAX_TRANSACTION_DATE.isoformat()}."
+        )
+    return selected, None
+
+
+@st.cache_resource(show_spinner=False)
+def build_engine(host, port, user, password, database):
     connection_url = URL.create(
         drivername="mysql+pymysql",
-        username=st.secrets["mysql"]["user"],
-        password=st.secrets["mysql"]["password"],
-        host=st.secrets["mysql"]["host"],
-        port=int(st.secrets["mysql"]["port"]),
-        database=st.secrets["mysql"]["database"]
+        username=user,
+        password=password,
+        host=host,
+        port=int(port),
+        database=database
     )
-    return create_engine(connection_url, pool_pre_ping=True)
+    return create_engine(
+        connection_url,
+        pool_pre_ping=True,
+        connect_args={"connect_timeout": 5}
+    )
 
-try:
-    engine = connect_db()
 
+def load_node_configs():
+    configs = {}
+    for name in NODE_ORDER:
+        if name in st.secrets:
+            node = st.secrets[name]
+            configs[name] = {
+                "host": node["host"],
+                "port": int(node["port"]),
+                "user": node["user"],
+                "password": node["password"],
+                "database": node["database"]
+            }
+    return configs
+
+
+def check_nodes():
+    """Ping every configured node and keep the engines that respond."""
+    configs = load_node_configs()
+    status = {}
+    engines = {}
+
+    for name in NODE_ORDER:
+        if name not in configs:
+            status[name] = {"online": False, "error": "Not configured"}
+            continue
+
+        cfg = configs[name]
+        try:
+            engine = build_engine(
+                cfg["host"],
+                cfg["port"],
+                cfg["user"],
+                cfg["password"],
+                cfg["database"]
+            )
+            with engine.connect() as connection:
+                connection.execute(text("SELECT 1"))
+            status[name] = {"online": True, "error": None}
+            engines[name] = engine
+        except Exception as e:
+            status[name] = {"online": False, "error": str(e)}
+
+    return status, engines
+
+
+def render_node_banner(status, active_nodes):
+    badges = []
+    for name in NODE_ORDER:
+        online = status[name]["online"]
+        is_active = name in active_nodes
+
+        if is_active:
+            border = "2px solid #2e7d32"
+            background = "rgba(46, 125, 50, 0.10)"
+        else:
+            border = "1px solid rgba(128, 128, 128, 0.35)"
+            background = "rgba(128, 128, 128, 0.08)"
+        label = NODE_LABELS[name]
+
+        color = "#2e7d32" if online else "#c62828"
+        state = "ONLINE" if online else "OFFLINE"
+
+        badges.append(
+            f'<div style="flex:1 1 180px; display:flex; justify-content:space-between; '
+            f'align-items:center; gap:10px; padding:10px 14px; border-radius:10px; '
+            f'border:{border}; background:{background};">'
+            f'<span style="font-weight:600;">{label}</span>'
+            f'<span style="color:{color}; font-weight:700; font-size:0.78rem; '
+            f'letter-spacing:0.04em;">● {state}</span>'
+            f'</div>'
+        )
+
+    st.markdown(
+        '<div style="display:flex; flex-wrap:wrap; gap:10px; margin:2px 0 10px;">'
+        + "".join(badges)
+        + "</div>",
+        unsafe_allow_html=True
+    )
+
+
+@st.fragment(
+    run_every=f"{NODE_STATUS_REFRESH_SECONDS}s" if NODE_STATUS_REFRESH_SECONDS else None
+)
+def node_status_monitor():
+    """Re-check every node and refresh the page when the active set changes."""
+    latest_status, _ = check_nodes()
+
+    latest_primary = latest_status["node0"]["online"]
+    latest_fragments = [
+        name for name in ("node1", "node2") if latest_status[name]["online"]
+    ]
+    latest_active = ["node0"] if latest_primary else latest_fragments
+
+    if SHOW_NODE_BANNER:
+        render_node_banner(latest_status, latest_active)
+
+    # Node 0 came back (or a fragment dropped out): rerun with the new source
+    if st.session_state.get("active_nodes") != latest_active:
+        st.session_state["active_nodes"] = latest_active
+        st.rerun()
+
+
+def scalar(engine, sql):
     with engine.connect() as connection:
-        connection.execute(text("SELECT 1"))
+        return connection.execute(text(sql)).scalar()
 
-    # Record count
+
+def read_df(engine, sql, params=None):
     with engine.connect() as connection:
-        total_records = connection.execute(
-            text("SELECT COUNT(*) FROM `transaction`")
-        ).scalar()
+        return pd.read_sql(text(sql), connection, params=params or {})
 
-    # Header row: title on the left, metric on the right
-    header_left, header_right = st.columns([4, 1], vertical_alignment="bottom")
 
-    with header_left:
-        st.title("Transactions Management System")
+def fetch_all(limit):
+    if primary:
+        return read_df(
+            engines["node0"],
+            "SELECT * FROM `transaction` ORDER BY trans_id LIMIT :limit",
+            {"limit": limit}
+        )
+
+    frames = [
+        read_df(
+            engines[name],
+            "SELECT * FROM `transaction` ORDER BY trans_id LIMIT :limit",
+            {"limit": limit}
+        )
+        for name in fragments
+    ]
+    if not frames:
+        return pd.DataFrame()
+
+    merged = pd.concat(frames, ignore_index=True)
+    return merged.sort_values("trans_id").head(limit).reset_index(drop=True)
+
+
+def fetch_search(column, value):
+    sql = f"SELECT * FROM `transaction` WHERE {column} = :search_value LIMIT 100"
+    params = {"search_value": value}
+
+    if primary:
+        return read_df(engines["node0"], sql, params)
+
+    frames = [read_df(engines[name], sql, params) for name in fragments]
+    if not frames:
+        return pd.DataFrame()
+
+    merged = pd.concat(frames, ignore_index=True)
+    return merged.sort_values("trans_id").head(100).reset_index(drop=True)
+
+
+def target_for(trans_id):
+    """Where a transaction lives: Node 1 for even IDs, Node 2 for odd."""
+    if primary:
+        return "node0"
+    return "node1" if int(trans_id) % 2 == 0 else "node2"
+
+
+def get_write_engine(trans_id):
+    target = target_for(trans_id)
+    if not status[target]["online"]:
+        raise RuntimeError(
+            f"Transaction {int(trans_id)} belongs to {NODE_LABELS[target]}, "
+            "which is currently offline."
+        )
+    return engines[target], NODE_LABELS[target]
+
+
+def fetch_transaction(trans_id):
+    engine, _ = get_write_engine(trans_id)
+    return read_df(
+        engine,
+        "SELECT * FROM `transaction` WHERE trans_id = :trans_id",
+        {"trans_id": int(trans_id)}
+    )
+
+
+def join_labels(labels):
+    if len(labels) == 1:
+        return labels[0]
+    return ", ".join(labels[:-1]) + " and " + labels[-1]
+
+
+def replication_targets(trans_id):
+    """Writes go to Node 0 (main/full copy) and the fragment that owns the ID."""
+    targets = []
+
+    if status["node0"]["online"]:
+        targets.append(("node0", engines["node0"]))
+
+    fragment = "node1" if int(trans_id) % 2 == 0 else "node2"
+    if status[fragment]["online"]:
+        targets.append((fragment, engines[fragment]))
+
+    return targets
+
+
+def replicate_write(trans_id, statement, params):
+    """Apply the same write to Node 0 and the owning fragment."""
+    targets = replication_targets(trans_id)
+    if not targets:
+        raise RuntimeError(
+            f"No online node available for transaction {int(trans_id)}."
+        )
+
+    applied = []
+    for name, engine in targets:
+        try:
+            with engine.begin() as connection:
+                connection.execute(text(statement), params)
+        except Exception as e:
+            already = (
+                f" Already applied to {join_labels(applied)}."
+                if applied else ""
+            )
+            raise RuntimeError(
+                f"Replication failed on {NODE_LABELS[name]}: {e}.{already}"
+            ) from e
+        applied.append(NODE_LABELS[name])
+
+    return applied
+
+
+def get_next_trans_id():
+    if primary:
+        max_id = scalar(engines["node0"], "SELECT MAX(trans_id) FROM `transaction`")
+    else:
+        values = [
+            scalar(engines[name], "SELECT MAX(trans_id) FROM `transaction`")
+            for name in fragments
+        ]
+        values = [value for value in values if value is not None]
+        max_id = max(values) if values else None
+
+    return int(max_id) + 1 if max_id is not None else 1
+
+
+# ---------------------------------------------------------------------
+# Check every node before rendering the page
+# ---------------------------------------------------------------------
+status, engines = check_nodes()
+online_nodes = [name for name in NODE_ORDER if status[name]["online"]]
+
+# Node 0 is always preferred; fragments are only used when Node 0 is down.
+primary = "node0" if status["node0"]["online"] else None
+fragments = [name for name in ("node1", "node2") if status[name]["online"]]
+
+header_left, header_right = st.columns([4, 1], vertical_alignment="bottom")
+
+with header_left:
+    st.title("Transactions Management System")
+
+if online_nodes:
+    if primary:
+        total_records = scalar(engines["node0"], "SELECT COUNT(*) FROM `transaction`")
+    else:
+        total_records = sum(
+            scalar(engines[name], "SELECT COUNT(*) FROM `transaction`")
+            for name in fragments
+        )
 
     with header_right:
         st.metric("Total Transactions", f"{total_records:,}")
+        if not primary and len(fragments) < 2:
+            st.caption("Partial data")
 
-    # Green connection highlight
-    st.success("Connected to Node 0 database!")
+# Banner with all three nodes; nodes currently in use get a green border
+active_nodes = ["node0"] if primary else fragments
 
-    # Show confirmation messages that survive a rerun
-    if "flash" in st.session_state:
-        st.success(st.session_state.pop("flash"))
+if SHOW_NODE_BANNER:
+    render_node_banner(status, active_nodes)
 
-    st.divider()
+if not online_nodes:
+    st.error("Unable to connect to any node. All configured databases are offline.")
+    with st.expander("Connection details"):
+        for name in NODE_ORDER:
+            st.code(f"{NODE_LABELS[name]}: {status[name]['error']}")
+    st.stop()
 
-    # 50/50 layout: both halves mirror each other
-    # (Streamlit automatically stacks the columns on narrow screens)
-    read_col, manage_col = st.columns(2, gap="large")
+if not primary:
+    used = " + ".join(NODE_LABELS[name] for name in fragments)
+    if len(fragments) == 2:
+        st.warning(
+            f"Node 0 is offline — reads are merged from {used} "
+            "(Node 1 = even IDs, Node 2 = odd IDs)."
+        )
+    else:
+        st.warning(
+            f"Node 0 and one fragment are offline — showing partial data "
+            f"from {used} only."
+        )
 
-    # ---------------------------------------------------------------
-    # LEFT HALF: READ + SEARCH
-    # ---------------------------------------------------------------
-    with read_col:
-        with st.container(height=620, border=True):
-            st.subheader("📖 Read & Search Transactions")
+# Show confirmation messages that survive a rerun
+if "flash" in st.session_state:
+    st.success(st.session_state.pop("flash"))
 
-            view_mode = st.segmented_control(
-                "View mode:",
-                ["View All", "Search"],
-                default="View All"
+st.divider()
+
+# 50/50 layout: both halves mirror each other
+read_col, manage_col = st.columns(2, gap="large")
+
+# ---------------------------------------------------------------------
+# LEFT HALF: READ + SEARCH
+# ---------------------------------------------------------------------
+with read_col:
+    with st.container(height=620, border=True):
+        st.subheader("Read & Search Transactions")
+
+        view_mode = st.segmented_control(
+            "View mode:",
+            ["View All", "Search"],
+            default="View All"
+        )
+        if view_mode is None:
+            view_mode = "View All"
+
+        if view_mode == "View All":
+            limit = st.selectbox(
+                "Number of records to display:",
+                [10, 25, 50, 100]
             )
-            if view_mode is None:
-                view_mode = "View All"
 
-            if view_mode == "View All":
-                limit = st.selectbox(
-                    "Number of records to display:",
-                    [10, 25, 50, 100]
+            records = fetch_all(limit)
+
+            st.dataframe(
+                records,
+                width="stretch",
+                height=380,
+                hide_index=True
+            )
+
+        else:
+            search_left, search_right = st.columns([1, 1])
+            with search_left:
+                search_type = st.selectbox(
+                    "Search by:",
+                    ["Transaction ID", "Account ID"]
+                )
+            with search_right:
+                search_value = st.number_input(
+                    "Enter ID",
+                    min_value=1,
+                    step=1
                 )
 
-                with engine.connect() as connection:
-                    records = pd.read_sql(
-                        text("SELECT * FROM `transaction` ORDER BY trans_id LIMIT :limit"),
-                        connection,
-                        params={"limit": limit}
-                    )
-
-                st.dataframe(
-                    records,
-                    width="stretch",
-                    height=380,
-                    hide_index=True
+            if st.button("Search", width="stretch"):
+                column = "trans_id" if search_type == "Transaction ID" else "account_id"
+                st.session_state["search_results"] = fetch_search(
+                    column, int(search_value)
+                )
+                st.session_state["search_label"] = (
+                    f"{search_type} = {int(search_value)}"
                 )
 
-            else:
-                search_left, search_right = st.columns([1, 1])
-                with search_left:
-                    search_type = st.selectbox(
-                        "Search by:",
-                        ["Transaction ID", "Account ID"]
-                    )
-                with search_right:
-                    search_value = st.number_input(
-                        "Enter ID",
-                        min_value=1,
-                        step=1
-                    )
+            if "search_results" in st.session_state:
+                results = st.session_state["search_results"]
 
-                if st.button("Search", width="stretch"):
-                    column = "trans_id" if search_type == "Transaction ID" else "account_id"
-
-                    query = text(
-                        f"SELECT * FROM `transaction` WHERE {column} = :search_value LIMIT 100"
-                    )
-
-                    with engine.connect() as connection:
-                        st.session_state["search_results"] = pd.read_sql(
-                            query,
-                            connection,
-                            params={"search_value": int(search_value)}
-                        )
-                    st.session_state["search_label"] = (
-                        f"{search_type} = {int(search_value)}"
-                    )
-
-                if "search_results" in st.session_state:
-                    results = st.session_state["search_results"]
-
-                    if results.empty:
-                        st.warning("No matching transactions found.")
-                    else:
-                        st.caption(f"Results for {st.session_state['search_label']}")
-                        st.dataframe(
-                            results,
-                            width="stretch",
-                            height=340,
-                            hide_index=True
-                        )
+                if results.empty:
+                    st.warning("No matching transactions found.")
                 else:
-                    st.info("Enter an ID and click Search.")
+                    st.caption(f"Results for {st.session_state['search_label']}")
+                    st.dataframe(
+                        results,
+                        width="stretch",
+                        height=340,
+                        hide_index=True
+                    )
+            else:
+                st.info("Enter an ID and click Search.")
 
-    # ---------------------------------------------------------------
-    # RIGHT HALF: CREATE / UPDATE / DELETE
-    # ---------------------------------------------------------------
-    with manage_col:
-        with st.container(height=620, border=True):
-            st.subheader("🛠️ Manage Transactions")
+# ---------------------------------------------------------------------
+# RIGHT HALF: CREATE / UPDATE / DELETE
+# ---------------------------------------------------------------------
+with manage_col:
+    with st.container(height=620, border=True):
+        st.subheader("Manage Transactions")
 
-            action = st.segmented_control(
-                "Action:",
-                ["➕ Create", "✏️ Update", "🗑️ Delete"],
-                default="➕ Create"
-            )
-            # Fall back to Create if the user deselects everything
-            if action is None:
-                action = "➕ Create"
+        action = st.segmented_control(
+            "Action:",
+            ["Create", "Update", "Delete"],
+            default="Create"
+        )
+        if action is None:
+            action = "Create"
 
-            # ---------------- CREATE ----------------
-            if action == "➕ Create":
-                with engine.connect() as connection:
-                    max_trans_id = connection.execute(
-                        text("SELECT MAX(trans_id) FROM `transaction`")
-                    ).scalar()
-                next_trans_id = int(max_trans_id) + 1 if max_trans_id is not None else 1
+        # ---------------- CREATE ----------------
+        if action == "Create":
+            next_trans_id = get_next_trans_id()
 
-                with st.form("create_transaction_form", clear_on_submit=True):
-                    id_left, id_right = st.columns(2)
-                    with id_left:
-                        create_trans_id = st.number_input(
-                            "Transaction ID",
-                            min_value=1,
-                            step=1,
-                            value=next_trans_id
-                        )
-                    with id_right:
-                        create_account_id = st.number_input(
-                            "Account ID",
-                            min_value=1,
-                            step=1,
-                            value=1
-                        )
-
-                    create_date = st.date_input(
-                        "Transaction Date",
-                        value=date.today()
+            with st.form("create_transaction_form", clear_on_submit=True):
+                id_left, id_right = st.columns(2)
+                with id_left:
+                    create_trans_id = st.number_input(
+                        "Transaction ID",
+                        min_value=1,
+                        step=1,
+                        value=next_trans_id
+                    )
+                with id_right:
+                    create_account_id = st.number_input(
+                        "Account ID",
+                        min_value=1,
+                        step=1,
+                        value=1
                     )
 
-                    amount_left, amount_right = st.columns(2)
-                    with amount_left:
-                        create_amount = st.number_input(
-                            "Amount",
-                            step=0.01,
-                            format="%.2f"
-                        )
-                    with amount_right:
-                        create_balance = st.number_input(
-                            "Balance",
-                            step=0.01,
-                            format="%.2f"
-                        )
+                create_year, create_month, create_day = render_date_selector(
+                    "Transaction Date",
+                    date.today(),
+                    "create_date"
+                )
 
-                    create_submitted = st.form_submit_button(
-                        "Create Transaction",
-                        width="stretch"
+                amount_left, amount_right = st.columns(2)
+                with amount_left:
+                    create_amount = st.number_input(
+                        "Amount",
+                        step=0.01,
+                        format="%.2f"
+                    )
+                with amount_right:
+                    create_balance = st.number_input(
+                        "Balance",
+                        step=0.01,
+                        format="%.2f"
                     )
 
-                if create_submitted:
-                    with engine.connect() as connection:
-                        existing = connection.execute(
-                            text("SELECT 1 FROM `transaction` WHERE trans_id = :trans_id"),
+                create_submitted = st.form_submit_button(
+                    "Create Transaction",
+                    width="stretch"
+                )
+
+            if create_submitted:
+                create_date, create_date_error = build_transaction_date(
+                    create_year, create_month, create_day
+                )
+
+                if create_date_error is not None:
+                    st.error(create_date_error)
+                else:
+                    try:
+                        write_engine, _ = get_write_engine(int(create_trans_id))
+
+                        existing = read_df(
+                            write_engine,
+                            "SELECT 1 FROM `transaction` WHERE trans_id = :trans_id",
                             {"trans_id": int(create_trans_id)}
-                        ).fetchone()
+                        )
 
-                    if existing is not None:
-                        st.error(f"Transaction ID {int(create_trans_id)} already exists.")
-                    else:
-                        try:
-                            with engine.begin() as connection:
-                                connection.execute(
-                                    text("""
-                                        INSERT INTO `transaction`
-                                            (trans_id, account_id, newdate, amount, balance)
-                                        VALUES
-                                            (:trans_id, :account_id, :newdate, :amount, :balance)
-                                    """),
-                                    {
-                                        "trans_id": int(create_trans_id),
-                                        "account_id": int(create_account_id),
-                                        "newdate": create_date,
-                                        "amount": float(create_amount),
-                                        "balance": float(create_balance)
-                                    }
-                                )
+                        if not existing.empty:
+                            st.error(f"Transaction ID {int(create_trans_id)} already exists.")
+                        else:
+                            applied = replicate_write(
+                                int(create_trans_id),
+                                """
+                                    INSERT INTO `transaction`
+                                        (trans_id, account_id, newdate, amount, balance)
+                                    VALUES
+                                        (:trans_id, :account_id, :newdate, :amount, :balance)
+                                """,
+                                {
+                                    "trans_id": int(create_trans_id),
+                                    "account_id": int(create_account_id),
+                                    "newdate": create_date,
+                                    "amount": float(create_amount),
+                                    "balance": float(create_balance)
+                                }
+                            )
                             st.session_state["flash"] = (
-                                f"Transaction {int(create_trans_id)} created successfully."
+                                f"Transaction {int(create_trans_id)} created on "
+                                f"{join_labels(applied)}."
                             )
                             st.rerun()
-                        except Exception as e:
-                            st.error("Failed to create transaction.")
-                            st.code(str(e))
+                    except RuntimeError as e:
+                        st.error(str(e))
+                    except Exception as e:
+                        st.error("Failed to create transaction.")
+                        st.code(str(e))
 
-            # ---------------- UPDATE ----------------
-            elif action == "✏️ Update":
-                update_id = st.number_input(
-                    "Transaction ID to update",
-                    min_value=1,
-                    step=1,
-                    key="update_search_id"
-                )
+        # ---------------- UPDATE ----------------
+        elif action == "Update":
+            update_id = st.number_input(
+                "Transaction ID to update",
+                min_value=1,
+                step=1,
+                key="update_search_id"
+            )
 
-                if st.button("Load Transaction", width="stretch"):
-                    with engine.connect() as connection:
-                        loaded = pd.read_sql(
-                            text("SELECT * FROM `transaction` WHERE trans_id = :trans_id"),
-                            connection,
-                            params={"trans_id": int(update_id)}
-                        )
+            if st.button("Load Transaction", width="stretch"):
+                try:
+                    loaded = fetch_transaction(int(update_id))
 
                     if loaded.empty:
                         st.session_state.pop("edit_record", None)
                         st.warning(f"Transaction {int(update_id)} not found.")
                     else:
                         st.session_state["edit_record"] = loaded.iloc[0].to_dict()
+                except RuntimeError as e:
+                    st.session_state.pop("edit_record", None)
+                    st.error(str(e))
 
-                edit_record = st.session_state.get("edit_record")
+            edit_record = st.session_state.get("edit_record")
 
-                if edit_record is not None:
-                    edit_trans_id = int(edit_record["trans_id"])
-                    st.caption(f"Editing transaction {edit_trans_id}")
+            if edit_record is not None:
+                edit_trans_id = int(edit_record["trans_id"])
+                st.caption(f"Editing transaction {edit_trans_id}")
 
-                    with st.form(f"update_transaction_form_{edit_trans_id}"):
-                        update_account_id = st.number_input(
-                            "Account ID",
-                            min_value=1,
-                            step=1,
-                            value=int(edit_record["account_id"])
+                with st.form(f"update_transaction_form_{edit_trans_id}"):
+                    update_account_id = st.number_input(
+                        "Account ID",
+                        min_value=1,
+                        step=1,
+                        value=int(edit_record["account_id"])
+                    )
+
+                    edit_date = edit_record["newdate"]
+                    update_year, update_month, update_day = render_date_selector(
+                        "Transaction Date",
+                        edit_date if edit_date is not None else date.today(),
+                        f"update_date_{edit_trans_id}"
+                    )
+
+                    amount_left, amount_right = st.columns(2)
+                    with amount_left:
+                        update_amount = st.number_input(
+                            "Amount",
+                            step=0.01,
+                            format="%.2f",
+                            value=float(edit_record["amount"])
+                        )
+                    with amount_right:
+                        update_balance = st.number_input(
+                            "Balance",
+                            step=0.01,
+                            format="%.2f",
+                            value=float(edit_record["balance"])
                         )
 
-                        edit_date = edit_record["newdate"]
-                        update_date = st.date_input(
-                            "Transaction Date",
-                            value=edit_date if edit_date is not None else date.today()
-                        )
+                    update_submitted = st.form_submit_button(
+                        "Save Changes",
+                        width="stretch"
+                    )
 
-                        amount_left, amount_right = st.columns(2)
-                        with amount_left:
-                            update_amount = st.number_input(
-                                "Amount",
-                                step=0.01,
-                                format="%.2f",
-                                value=float(edit_record["amount"])
-                            )
-                        with amount_right:
-                            update_balance = st.number_input(
-                                "Balance",
-                                step=0.01,
-                                format="%.2f",
-                                value=float(edit_record["balance"])
-                            )
+                if update_submitted:
+                    update_date, update_date_error = build_transaction_date(
+                        update_year, update_month, update_day
+                    )
 
-                        update_submitted = st.form_submit_button(
-                            "Save Changes",
-                            width="stretch"
-                        )
-
-                    if update_submitted:
+                    if update_date_error is not None:
+                        st.error(update_date_error)
+                    else:
                         try:
-                            with engine.begin() as connection:
-                                connection.execute(
-                                    text("""
-                                        UPDATE `transaction`
-                                        SET account_id = :account_id,
-                                            newdate = :newdate,
-                                            amount = :amount,
-                                            balance = :balance
-                                        WHERE trans_id = :trans_id
-                                    """),
-                                    {
-                                        "account_id": int(update_account_id),
-                                        "newdate": update_date,
-                                        "amount": float(update_amount),
-                                        "balance": float(update_balance),
-                                        "trans_id": edit_trans_id
-                                    }
-                                )
+                            applied = replicate_write(
+                                edit_trans_id,
+                                """
+                                    UPDATE `transaction`
+                                    SET account_id = :account_id,
+                                        newdate = :newdate,
+                                        amount = :amount,
+                                        balance = :balance
+                                    WHERE trans_id = :trans_id
+                                """,
+                                {
+                                    "account_id": int(update_account_id),
+                                    "newdate": update_date,
+                                    "amount": float(update_amount),
+                                    "balance": float(update_balance),
+                                    "trans_id": edit_trans_id
+                                }
+                            )
                             st.session_state["flash"] = (
-                                f"Transaction {edit_trans_id} updated successfully."
+                                f"Transaction {edit_trans_id} updated on "
+                                f"{join_labels(applied)}."
                             )
                             st.session_state.pop("edit_record", None)
                             st.rerun()
+                        except RuntimeError as e:
+                            st.error(str(e))
                         except Exception as e:
                             st.error("Failed to update transaction.")
                             st.code(str(e))
 
-            # ---------------- DELETE ----------------
+        # ---------------- DELETE ----------------
+        else:
+            delete_id = st.number_input(
+                "Transaction ID to delete",
+                min_value=1,
+                step=1,
+                key="delete_search_id"
+            )
+
+            try:
+                delete_record = fetch_transaction(int(delete_id))
+                delete_error = None
+            except RuntimeError as e:
+                delete_record = None
+                delete_error = str(e)
+
+            if delete_error is not None:
+                st.error(delete_error)
+            elif delete_record.empty:
+                st.warning(f"Transaction {int(delete_id)} not found.")
             else:
-                delete_id = st.number_input(
-                    "Transaction ID to delete",
-                    min_value=1,
-                    step=1,
-                    key="delete_search_id"
+                st.dataframe(
+                    delete_record,
+                    width="stretch",
+                    height=90,
+                    hide_index=True
                 )
 
-                with engine.connect() as connection:
-                    delete_record = pd.read_sql(
-                        text("SELECT * FROM `transaction` WHERE trans_id = :trans_id"),
-                        connection,
-                        params={"trans_id": int(delete_id)}
-                    )
+                confirm_delete = st.checkbox(
+                    f"Confirm permanent delete of transaction {int(delete_id)}."
+                )
 
-                if delete_record.empty:
-                    st.warning(f"Transaction {int(delete_id)} not found.")
-                else:
-                    st.dataframe(
-                        delete_record,
-                        width="stretch",
-                        height=90,
-                        hide_index=True
-                    )
-
-                    confirm_delete = st.checkbox(
-                        f"Confirm permanent delete of transaction {int(delete_id)}."
-                    )
-
-                    if st.button(
-                        "Delete Transaction",
-                        width="stretch",
-                        disabled=not confirm_delete
-                    ):
-                        try:
-                            with engine.begin() as connection:
-                                connection.execute(
-                                    text("DELETE FROM `transaction` WHERE trans_id = :trans_id"),
-                                    {"trans_id": int(delete_id)}
-                                )
-                            st.session_state["flash"] = (
-                                f"Transaction {int(delete_id)} deleted successfully."
-                            )
-                            st.rerun()
-                        except Exception as e:
-                            st.error("Failed to delete transaction.")
-                            st.code(str(e))
-
-except Exception as e:
-    st.error("Unable to connect to Node 0 database.")
-    st.code(str(e))
+                if st.button(
+                    "Delete Transaction",
+                    width="stretch",
+                    disabled=not confirm_delete
+                ):
+                    try:
+                        applied = replicate_write(
+                            int(delete_id),
+                            "DELETE FROM `transaction` WHERE trans_id = :trans_id",
+                            {"trans_id": int(delete_id)}
+                        )
+                        st.session_state["flash"] = (
+                            f"Transaction {int(delete_id)} deleted from "
+                            f"{join_labels(applied)}."
+                        )
+                        st.rerun()
+                    except RuntimeError as e:
+                        st.error(str(e))
+                    except Exception as e:
+                        st.error("Failed to delete transaction.")
+                        st.code(str(e))
