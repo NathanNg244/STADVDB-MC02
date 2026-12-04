@@ -1,9 +1,22 @@
 
+import sys
+from pathlib import Path
+
 import streamlit as st
 import pandas as pd
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import URL
 from datetime import date
+
+# Shared helpers live at the repository root.
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from common.replication import (  # noqa: E402
+    NODE_LABELS,
+    join_labels,
+    replicate_write,
+    transaction_lock,
+)
 
 # Page configuration
 st.set_page_config(
@@ -14,11 +27,6 @@ st.set_page_config(
 
 # Node 0 is the origin/full copy. Node 1 holds even trans_ids, Node 2 odd.
 NODE_ORDER = ["node0", "node1", "node2"]
-NODE_LABELS = {
-    "node0": "Node 0",
-    "node1": "Node 1",
-    "node2": "Node 2"
-}
 
 # Set to False to hide the node status banner
 SHOW_NODE_BANNER = True
@@ -103,6 +111,9 @@ def build_engine(host, port, user, password, database):
     return create_engine(
         connection_url,
         pool_pre_ping=True,
+        pool_size=10,
+        max_overflow=20,
+        pool_timeout=30,
         connect_args={"connect_timeout": 5}
     )
 
@@ -281,52 +292,6 @@ def fetch_transaction(trans_id):
         "SELECT * FROM `transaction` WHERE trans_id = :trans_id",
         {"trans_id": int(trans_id)}
     )
-
-
-def join_labels(labels):
-    if len(labels) == 1:
-        return labels[0]
-    return ", ".join(labels[:-1]) + " and " + labels[-1]
-
-
-def replication_targets(trans_id):
-    """Writes go to Node 0 (main/full copy) and the fragment that owns the ID."""
-    targets = []
-
-    if status["node0"]["online"]:
-        targets.append(("node0", engines["node0"]))
-
-    fragment = "node1" if int(trans_id) % 2 == 0 else "node2"
-    if status[fragment]["online"]:
-        targets.append((fragment, engines[fragment]))
-
-    return targets
-
-
-def replicate_write(trans_id, statement, params):
-    """Apply the same write to Node 0 and the owning fragment."""
-    targets = replication_targets(trans_id)
-    if not targets:
-        raise RuntimeError(
-            f"No online node available for transaction {int(trans_id)}."
-        )
-
-    applied = []
-    for name, engine in targets:
-        try:
-            with engine.begin() as connection:
-                connection.execute(text(statement), params)
-        except Exception as e:
-            already = (
-                f" Already applied to {join_labels(applied)}."
-                if applied else ""
-            )
-            raise RuntimeError(
-                f"Replication failed on {NODE_LABELS[name]}: {e}.{already}"
-            ) from e
-        applied.append(NODE_LABELS[name])
-
-    return applied
 
 
 def get_next_trans_id():
@@ -546,38 +511,47 @@ with manage_col:
                     st.error(create_date_error)
                 else:
                     try:
-                        write_engine, _ = get_write_engine(int(create_trans_id))
-
-                        existing = read_df(
-                            write_engine,
-                            "SELECT 1 FROM `transaction` WHERE trans_id = :trans_id",
-                            {"trans_id": int(create_trans_id)}
+                        write_engine, _ = get_write_engine(
+                            int(create_trans_id)
                         )
+                        with transaction_lock(
+                            int(create_trans_id), status, engines
+                        ):
+                            existing = read_df(
+                                write_engine,
+                                "SELECT 1 FROM `transaction` WHERE trans_id = :trans_id",
+                                {"trans_id": int(create_trans_id)}
+                            )
 
-                        if not existing.empty:
-                            st.error(f"Transaction ID {int(create_trans_id)} already exists.")
-                        else:
-                            applied = replicate_write(
-                                int(create_trans_id),
-                                """
-                                    INSERT INTO `transaction`
-                                        (trans_id, account_id, newdate, amount, balance)
-                                    VALUES
-                                        (:trans_id, :account_id, :newdate, :amount, :balance)
-                                """,
-                                {
-                                    "trans_id": int(create_trans_id),
-                                    "account_id": int(create_account_id),
-                                    "newdate": create_date,
-                                    "amount": float(create_amount),
-                                    "balance": float(create_balance)
-                                }
-                            )
-                            st.session_state["flash"] = (
-                                f"Transaction {int(create_trans_id)} created on "
-                                f"{join_labels(applied)}."
-                            )
-                            st.rerun()
+                            if not existing.empty:
+                                st.error(
+                                    f"Transaction ID {int(create_trans_id)} "
+                                    "already exists."
+                                )
+                            else:
+                                applied = replicate_write(
+                                    int(create_trans_id),
+                                    """
+                                        INSERT INTO `transaction`
+                                            (trans_id, account_id, newdate, amount, balance)
+                                        VALUES
+                                            (:trans_id, :account_id, :newdate, :amount, :balance)
+                                    """,
+                                    {
+                                        "trans_id": int(create_trans_id),
+                                        "account_id": int(create_account_id),
+                                        "newdate": create_date,
+                                        "amount": float(create_amount),
+                                        "balance": float(create_balance)
+                                    },
+                                    status,
+                                    engines,
+                                )
+                                st.session_state["flash"] = (
+                                    f"Transaction {int(create_trans_id)} created on "
+                                    f"{join_labels(applied)}."
+                                )
+                                st.rerun()
                     except RuntimeError as e:
                         st.error(str(e))
                     except Exception as e:
@@ -657,30 +631,36 @@ with manage_col:
                         st.error(update_date_error)
                     else:
                         try:
-                            applied = replicate_write(
-                                edit_trans_id,
-                                """
-                                    UPDATE `transaction`
-                                    SET account_id = :account_id,
-                                        newdate = :newdate,
-                                        amount = :amount,
-                                        balance = :balance
-                                    WHERE trans_id = :trans_id
-                                """,
-                                {
-                                    "account_id": int(update_account_id),
-                                    "newdate": update_date,
-                                    "amount": float(update_amount),
-                                    "balance": float(update_balance),
-                                    "trans_id": edit_trans_id
-                                }
-                            )
-                            st.session_state["flash"] = (
-                                f"Transaction {edit_trans_id} updated on "
-                                f"{join_labels(applied)}."
-                            )
-                            st.session_state.pop("edit_record", None)
-                            st.rerun()
+                            with transaction_lock(
+                                int(edit_trans_id), status, engines
+                            ):
+                                applied = replicate_write(
+                                    edit_trans_id,
+                                    """
+                                        UPDATE `transaction`
+                                        SET account_id = :account_id,
+                                            newdate = :newdate,
+                                            amount = :amount,
+                                            balance = :balance
+                                        WHERE trans_id = :trans_id
+                                    """,
+                                    {
+                                        "account_id": int(update_account_id),
+                                        "newdate": update_date,
+                                        "amount": float(update_amount),
+                                        "balance": float(update_balance),
+                                        "trans_id": edit_trans_id
+                                    },
+                                    status,
+                                    engines,
+                                    lock_row=True,
+                                )
+                                st.session_state["flash"] = (
+                                    f"Transaction {edit_trans_id} updated on "
+                                    f"{join_labels(applied)}."
+                                )
+                                st.session_state.pop("edit_record", None)
+                                st.rerun()
                         except RuntimeError as e:
                             st.error(str(e))
                         except Exception as e:
@@ -725,16 +705,20 @@ with manage_col:
                     disabled=not confirm_delete
                 ):
                     try:
-                        applied = replicate_write(
-                            int(delete_id),
-                            "DELETE FROM `transaction` WHERE trans_id = :trans_id",
-                            {"trans_id": int(delete_id)}
-                        )
-                        st.session_state["flash"] = (
-                            f"Transaction {int(delete_id)} deleted from "
-                            f"{join_labels(applied)}."
-                        )
-                        st.rerun()
+                        with transaction_lock(int(delete_id), status, engines):
+                            applied = replicate_write(
+                                int(delete_id),
+                                "DELETE FROM `transaction` WHERE trans_id = :trans_id",
+                                {"trans_id": int(delete_id)},
+                                status,
+                                engines,
+                                lock_row=True,
+                            )
+                            st.session_state["flash"] = (
+                                f"Transaction {int(delete_id)} deleted from "
+                                f"{join_labels(applied)}."
+                            )
+                            st.rerun()
                     except RuntimeError as e:
                         st.error(str(e))
                     except Exception as e:
