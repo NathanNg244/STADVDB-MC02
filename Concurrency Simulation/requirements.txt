@@ -1,4 +1,0 @@
-streamlit>=1.66
-pandas
-SQLAlchemy
-PyMySQL
