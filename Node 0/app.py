@@ -1,5 +1,6 @@
 
 import sys
+import tomllib
 from pathlib import Path
 
 import streamlit as st
@@ -18,9 +19,14 @@ from common.replication import (  # noqa: E402
     transaction_lock,
 )
 
+# The node this app is centered on. Node 0 is the full copy, so its app reads
+# Node 0 directly. Node 1 and Node 2 own one parity fragment each, so their
+# apps read their own fragment plus the sibling fragment for the other half.
+HOME_NODE = "node0"
+
 # Page configuration
 st.set_page_config(
-    page_title="Transactions Management - Node 0",
+    page_title=f"Transactions Management - {NODE_LABELS[HOME_NODE]}",
     page_icon="🗄️",
     layout="wide"
 )
@@ -119,10 +125,21 @@ def build_engine(host, port, user, password, database):
 
 
 def load_node_configs():
+    # Read this app folder's secrets directly so the app works regardless of
+    # the shell's current directory.
+    secrets_path = (
+        Path(__file__).resolve().parent / ".streamlit" / "secrets.toml"
+    )
+    if secrets_path.exists():
+        with secrets_path.open("rb") as handle:
+            data = tomllib.load(handle)
+    else:
+        data = st.secrets
+
     configs = {}
     for name in NODE_ORDER:
-        if name in st.secrets:
-            node = st.secrets[name]
+        if name in data:
+            node = data[name]
             configs[name] = {
                 "host": node["host"],
                 "port": int(node["port"]),
@@ -169,9 +186,14 @@ def render_node_banner(status, active_nodes):
         online = status[name]["online"]
         is_active = name in active_nodes
 
-        if is_active:
+        if is_active and online:
             border = "2px solid #2e7d32"
             background = "rgba(46, 125, 50, 0.10)"
+        elif is_active:
+            # Highlighted node that is currently offline (for example, a
+            # Node 1 app while Node 1 itself is down).
+            border = "2px solid #c62828"
+            background = "rgba(198, 40, 40, 0.08)"
         else:
             border = "1px solid rgba(128, 128, 128, 0.35)"
             background = "rgba(128, 128, 128, 0.08)"
@@ -198,23 +220,66 @@ def render_node_banner(status, active_nodes):
     )
 
 
+def select_read_sources(node_status):
+    """Choose the read sources for this app's home node.
+
+    Returns ``(primary, fragments)``. When ``primary`` is set, it is the full
+    copy to read from. Otherwise ``fragments`` are merged to form the full
+    dataset.
+
+    - Node 0 app: read Node 0 when online, else merge the fragments.
+    - Node 1/Node 2 app: read both fragments (home first), because the home
+      node only owns half the rows. If a fragment is down, fall back to the
+      full copy on Node 0.
+    """
+    fragments = [
+        name for name in ("node1", "node2") if node_status[name]["online"]
+    ]
+
+    if HOME_NODE == "node0":
+        primary = "node0" if node_status["node0"]["online"] else None
+    else:
+        primary = (
+            "node0"
+            if node_status["node0"]["online"] and len(fragments) < 2
+            else None
+        )
+
+    return primary, fragments
+
+
+def active_nodes_for(node_status):
+    """Nodes this app is currently reading from."""
+    primary, fragments = select_read_sources(node_status)
+    return ["node0"] if primary else fragments
+
+
+def highlight_nodes_for(node_status):
+    """Node(s) to highlight in the banner to identify this app.
+
+    Node 0's app highlights its active read sources. The Node 1 and Node 2
+    apps highlight only their central/home node so the three apps look
+    different even when they read the same fragments.
+    """
+    if HOME_NODE == "node0":
+        return active_nodes_for(node_status)
+    return [HOME_NODE]
+
+
 @st.fragment(
     run_every=f"{NODE_STATUS_REFRESH_SECONDS}s" if NODE_STATUS_REFRESH_SECONDS else None
 )
 def node_status_monitor():
     """Re-check every node and refresh the page when the active set changes."""
     latest_status, _ = check_nodes()
-
-    latest_primary = latest_status["node0"]["online"]
-    latest_fragments = [
-        name for name in ("node1", "node2") if latest_status[name]["online"]
-    ]
-    latest_active = ["node0"] if latest_primary else latest_fragments
+    latest_active = active_nodes_for(latest_status)
+    latest_highlight = highlight_nodes_for(latest_status)
 
     if SHOW_NODE_BANNER:
-        render_node_banner(latest_status, latest_active)
+        render_node_banner(latest_status, latest_highlight)
 
-    # Node 0 came back (or a fragment dropped out): rerun with the new source
+    # The active read set changed (a node came back or dropped out): rerun
+    # with the new source.
     if st.session_state.get("active_nodes") != latest_active:
         st.session_state["active_nodes"] = latest_active
         st.rerun()
@@ -314,14 +379,14 @@ def get_next_trans_id():
 status, engines = check_nodes()
 online_nodes = [name for name in NODE_ORDER if status[name]["online"]]
 
-# Node 0 is always preferred; fragments are only used when Node 0 is down.
-primary = "node0" if status["node0"]["online"] else None
-fragments = [name for name in ("node1", "node2") if status[name]["online"]]
+# Node 0 is the full copy; Node 1/Node 2 own one parity fragment each.
+primary, fragments = select_read_sources(status)
 
 header_left, header_right = st.columns([4, 1], vertical_alignment="bottom")
 
 with header_left:
     st.title("Transactions Management System")
+    st.caption(f"Home node: {NODE_LABELS[HOME_NODE]}")
 
 if online_nodes:
     if primary:
@@ -337,11 +402,12 @@ if online_nodes:
         if not primary and len(fragments) < 2:
             st.caption("Partial data")
 
-# Banner with all three nodes; nodes currently in use get a green border
-active_nodes = ["node0"] if primary else fragments
+# Banner with all three nodes; the central node is highlighted so the
+# Node 0/1/2 apps are visually distinct.
+highlighted_nodes = highlight_nodes_for(status)
 
 if SHOW_NODE_BANNER:
-    render_node_banner(status, active_nodes)
+    render_node_banner(status, highlighted_nodes)
 
 if not online_nodes:
     st.error("Unable to connect to any node. All configured databases are offline.")
@@ -350,7 +416,17 @@ if not online_nodes:
             st.code(f"{NODE_LABELS[name]}: {status[name]['error']}")
     st.stop()
 
-if not primary:
+if primary and HOME_NODE != "node0":
+    offline = [
+        NODE_LABELS[name]
+        for name in ("node1", "node2")
+        if not status[name]["online"]
+    ]
+    verb = "is" if len(offline) == 1 else "are"
+    st.warning(
+        f"{join_labels(offline)} {verb} offline — using the full copy on Node 0."
+    )
+elif not primary and not status["node0"]["online"]:
     used = " + ".join(NODE_LABELS[name] for name in fragments)
     if len(fragments) == 2:
         st.warning(

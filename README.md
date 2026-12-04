@@ -10,17 +10,48 @@ Distributed transactions database project with three MySQL nodes:
 
 | Folder | Purpose |
 |---|---|
-| `Node 0/` | Main transactions webapp (view, search, create, update, delete). |
+| `Node 0/` | Transactions webapp centered on Node 0 (full copy). |
+| `Node 1/` | Transactions webapp centered on Node 1 (even-ID fragment). |
+| `Node 2/` | Transactions webapp centered on Node 2 (odd-ID fragment). |
 | `Concurrency Simulation/` | Standalone app that runs the concurrency and consistency cases. |
-| `common/` | Shared replication and locking helpers used by both apps. |
+| `common/` | Shared replication and locking helpers used by every app. |
 | `CONCURRENCY_REPORT.md` | Generated results of the three simulation cases. |
 
-## Running the main app
+All three webapps have the same UI and CRUD features; only the home node
+differs.
+
+## Home node behavior
+
+Each app prefers its home node for reads, but still reaches the full dataset
+through the other nodes.
+
+| App | Reads when all nodes are online | Fallback |
+|---|---|---|
+| Node 0 | Node 0 (full copy) | Merge online fragments |
+| Node 1 | Node 1 + Node 2 (full dataset) | Node 0 full copy if a fragment is down |
+| Node 2 | Node 2 + Node 1 (full dataset) | Node 0 full copy if a fragment is down |
+
+Writes are identical from every app: Node 0 plus the parity owner (even ID ->
+Node 1, odd ID -> Node 2). The advisory lock is also global, so users on
+different webapps cannot write the same row at the same time.
+
+## Running the webapps
+
+Use a separate terminal for each app, starting from the repository root. The
+apps read their own folder's `secrets.toml`, so the shell directory does not
+change which database configuration is used.
 
 ```powershell
+# Node 0
 cd "Node 0"
 pip install -r requirements.txt
 streamlit run app.py
+
+# Node 1 (new terminal, from the repository root)
+streamlit run "Node 1/app.py" --server.port 8503
+
+# Node 2 (new terminal, from the repository root)
+streamlit run "Node 2/app.py" --server.port 8504
 ```
 
 ## Running the concurrency simulation
@@ -68,6 +99,6 @@ disagreeing.
 
 ## Configuration
 
-Connection settings live in `Node 0/.streamlit/secrets.toml` under the
-`[node0]`, `[node1]`, and `[node2]` sections. `Concurrency Simulation/` has its
-own copy at `Concurrency Simulation/.streamlit/secrets.toml`.
+Connection settings live in each app folder under
+`.streamlit/secrets.toml`, with `[node0]`, `[node1]`, and `[node2]` sections.
+`Node 1/`, `Node 2/`, and `Concurrency Simulation/` each have their own copy.

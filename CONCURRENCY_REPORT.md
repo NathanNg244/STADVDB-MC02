@@ -1,6 +1,6 @@
 # Concurrency and Consistency Report
 
-Generated: 2026-12-04 08:46:52
+Generated: 2026-12-04 15:25:18
 
 Temporary transaction used for every case: `trans_id = 9900000` (even ID, owned by Node 1). The row is seeded before each case and deleted afterwards.
 
@@ -20,17 +20,17 @@ Isolation level: `REPEATABLE READ`
 
 | Time | Transaction | Node | Action | Value | Wait (s) |
 |---|---|---|---|---|---|
-| 08:46:36.837 | Transaction B (reader) | Node 1 | SELECT balance | 1000.0 |  |
-| 08:46:36.848 | Transaction A (reader) | Node 0 | SELECT balance | 1000.0 |  |
-| 08:46:37.088 | Transaction B (reader) | Node 1 | SELECT balance (again) | 1000.0 |  |
-| 08:46:37.106 | Transaction A (reader) | Node 0 | SELECT balance (again) | 1000.0 |  |
+| 15:25:14.373 | Transaction A (reader) | Node 0 | SELECT balance | 1000.0 |  |
+| 15:25:14.373 | Transaction B (reader) | Node 1 | SELECT balance | 1000.0 |  |
+| 15:25:14.583 | Transaction A (reader) | Node 0 | SELECT balance (again) | 1000.0 |  |
+| 15:25:14.584 | Transaction B (reader) | Node 1 | SELECT balance (again) | 1000.0 |  |
 
 Observed values:
 
 | Observation | Balance |
 |---|---|
-| Reader on Node 1 | 1000.00 |
 | Reader on Node 0 | 1000.00 |
+| Reader on Node 1 | 1000.00 |
 
 Final state:
 
@@ -51,16 +51,16 @@ Isolation level: `REPEATABLE READ`
 
 | Time | Transaction | Node | Action | Value | Wait (s) |
 |---|---|---|---|---|---|
-| 08:46:41.995 | Transaction W (writer) | Node 0 | GET_LOCK | acquired | 0.09 |
-| 08:46:42.648 | Transaction W (writer) | Node 0 | SELECT ... FOR UPDATE | 1000.0 |  |
-| 08:46:42.701 | Transaction W (writer) | Node 0 | UPDATE balance | 1100.0 |  |
-| 08:46:43.530 | Transaction R1 (reader) | Node 0 | SELECT balance | 1000.0 |  |
-| 08:46:43.626 | Transaction W (writer) | Node 0 | COMMIT | 1100.0 |  |
-| 08:46:43.826 | Transaction W (writer) | Node 1 | UPDATE balance | 1100.0 |  |
-| 08:46:43.826 | Transaction W (writer) | Node 0 | RELEASE_LOCK |  |  |
-| 08:46:43.928 | Transaction R2 (reader) | Node 0 | GET_LOCK | acquired | 0.59 |
-| 08:46:44.135 | Transaction R2 (reader) | Node 1 | SELECT balance | 1100.0 |  |
-| 08:46:44.135 | Transaction R2 (reader) | Node 0 | RELEASE_LOCK |  |  |
+| 15:25:15.604 | Transaction W (writer) | Node 0 | GET_LOCK | acquired | 0.02 |
+| 15:25:15.846 | Transaction W (writer) | Node 0 | SELECT ... FOR UPDATE | 1000.0 |  |
+| 15:25:15.856 | Transaction W (writer) | Node 0 | UPDATE balance | 1100.0 |  |
+| 15:25:16.026 | Transaction R1 (reader) | Node 0 | SELECT balance | 1000.0 |  |
+| 15:25:16.048 | Transaction W (writer) | Node 0 | COMMIT | 1100.0 |  |
+| 15:25:16.089 | Transaction W (writer) | Node 1 | UPDATE balance | 1100.0 |  |
+| 15:25:16.089 | Transaction W (writer) | Node 0 | RELEASE_LOCK |  |  |
+| 15:25:16.108 | Transaction R2 (reader) | Node 0 | GET_LOCK | acquired | 0.11 |
+| 15:25:16.150 | Transaction R2 (reader) | Node 1 | SELECT balance | 1100.0 |  |
+| 15:25:16.150 | Transaction R2 (reader) | Node 0 | RELEASE_LOCK |  |  |
 
 Observed values:
 
@@ -88,18 +88,18 @@ Isolation level: `SERIALIZABLE`
 
 | Time | Transaction | Node | Action | Value | Wait (s) |
 |---|---|---|---|---|---|
-| 08:46:49.055 | Transaction B (+100) | Node 0 | GET_LOCK | acquired | 0.14 |
-| 08:46:49.643 | Transaction B (+100) | Node 0 | SELECT ... FOR UPDATE | 1000.0 |  |
-| 08:46:49.901 | Transaction B (+100) | Node 0 | UPDATE balance | 1100.0 |  |
-| 08:46:50.000 | Transaction B (+100) | Node 0 | COMMIT | 1100.0 |  |
-| 08:46:50.193 | Transaction B (+100) | Node 1 | UPDATE balance | 1100.0 |  |
-| 08:46:50.193 | Transaction B (+100) | Node 0 | RELEASE_LOCK |  |  |
-| 08:46:50.308 | Transaction A (+150) | Node 0 | GET_LOCK | acquired | 0.87 |
-| 08:46:50.429 | Transaction A (+150) | Node 0 | SELECT ... FOR UPDATE | 1100.0 |  |
-| 08:46:50.687 | Transaction A (+150) | Node 0 | UPDATE balance | 1250.0 |  |
-| 08:46:50.789 | Transaction A (+150) | Node 0 | COMMIT | 1250.0 |  |
-| 08:46:50.997 | Transaction A (+150) | Node 1 | UPDATE balance | 1250.0 |  |
-| 08:46:50.997 | Transaction A (+150) | Node 0 | RELEASE_LOCK |  |  |
+| 15:25:17.137 | Transaction B (+100) | Node 0 | GET_LOCK | acquired | 0.02 |
+| 15:25:17.266 | Transaction B (+100) | Node 0 | SELECT ... FOR UPDATE | 1000.0 |  |
+| 15:25:17.477 | Transaction B (+100) | Node 0 | UPDATE balance | 1100.0 |  |
+| 15:25:17.498 | Transaction B (+100) | Node 0 | COMMIT | 1100.0 |  |
+| 15:25:17.574 | Transaction B (+100) | Node 1 | UPDATE balance | 1100.0 |  |
+| 15:25:17.574 | Transaction B (+100) | Node 0 | RELEASE_LOCK |  |  |
+| 15:25:17.630 | Transaction A (+150) | Node 0 | GET_LOCK | acquired | 0.39 |
+| 15:25:17.690 | Transaction A (+150) | Node 0 | SELECT ... FOR UPDATE | 1100.0 |  |
+| 15:25:17.906 | Transaction A (+150) | Node 0 | UPDATE balance | 1250.0 |  |
+| 15:25:17.928 | Transaction A (+150) | Node 0 | COMMIT | 1250.0 |  |
+| 15:25:17.998 | Transaction A (+150) | Node 1 | UPDATE balance | 1250.0 |  |
+| 15:25:17.998 | Transaction A (+150) | Node 0 | RELEASE_LOCK |  |  |
 
 Final state:
 
