@@ -209,7 +209,7 @@ def _release_lock(connection, trans_id):
 # Case 1: concurrent readers
 # ---------------------------------------------------------------------
 def run_case_1(nodes, trans_id=SIM_TRANS_ID):
-    engines = build_engines(nodes, "REPEATABLE READ")
+    engines = build_engines(nodes, "READ COMMITTED")
     status = _status_all_online()
     logs = []
     errors = []
@@ -268,12 +268,13 @@ def run_case_1(nodes, trans_id=SIM_TRANS_ID):
         return {
             "case": 1,
             "title": "Case 1 - Concurrent transactions reading the same item",
-            "isolation": "REPEATABLE READ",
+            "isolation": "READ COMMITTED",
             "description": (
                 "Two read-only transactions on Node 0 and Node 1 start "
                 "together and each read the same transaction twice. "
-                "REPEATABLE READ gives each transaction one stable snapshot, "
-                "so both reads return the same value and nothing changes."
+                "READ COMMITTED gives each statement a fresh snapshot, so "
+                "both reads return the same value because no other "
+                "transaction commits between them."
             ),
             "logs": logs,
             "highlights": observed,
